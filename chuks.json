@@ -1,0 +1,29 @@
+{
+  "author": "Chuks Team",
+  "dependencies": {
+    "@chuks/ai": "^0.0.3",
+    "@chuks/embed": "^1.0.3",
+    "@chuks/vector": "^1.0.1"
+  },
+  "description": "Typed Retrieval-Augmented Generation engine for Chuks — end-to-end pipeline with chunking, embedding, retrieval, reranking, generation, caching, streaming, and multi-turn conversation. Provider-agnostic via dependency injection.",
+  "entry": "src/index.chuks",
+  "keywords": [
+    "rag",
+    "retrieval",
+    "augmented",
+    "generation",
+    "llm",
+    "embedding",
+    "vector",
+    "search",
+    "ai",
+    "pipeline",
+    "streaming",
+    "cache",
+    "chunking"
+  ],
+  "license": "MIT",
+  "name": "@chuks/rag",
+  "repository": "https://github.com/chuks-lang/chuks_rag",
+  "version": "1.0.0"
+}

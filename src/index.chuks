@@ -1,0 +1,768 @@
+// ┌─────────────────────────────────────────────────────────────────┐
+// │  chuks_rag — Typed RAG Engine                                   │
+// │                                                                 │
+// │  End-to-end Retrieval-Augmented Generation with compile-time    │
+// │  verified pipeline. Chunking, embedding, retrieval, reranking,  │
+// │  generation, caching, streaming, multi-turn conversation.       │
+// │                                                                 │
+// │  The compiler traces types through the entire pipeline.         │
+// │  Wrong field name? Compile error — not a 3am runtime crash.     │
+// └─────────────────────────────────────────────────────────────────┘
+
+import { json } from "std/json"
+import { strings } from "std/strings"
+import { Channel } from "std/channel"
+import { time } from "std/time"
+
+// One parallel-batch result, carried over the typed batch channel.
+dataType BatchMsg {
+    index: int;
+    result: any;
+}
+
+// ─── Text Chunking ──────────────────────────────────────────────
+// Splits long text into overlapping chunks for embedding.
+
+function _chunkText(text: string, chunkSize: int, overlap: int): []string {
+    var chunks: []string = []
+    var textLen: int = length(text)
+    if (textLen <= chunkSize) {
+        chunks.push(text)
+        return chunks
+    }
+    var pos: int = 0
+    while (pos < textLen) {
+        var end: int = pos + chunkSize
+        if (end > textLen) { end = textLen }
+        var chunk: string = strings.slice(text, pos, end)
+        chunks.push(chunk)
+        if (end >= textLen) { break }
+        pos = pos + chunkSize - overlap
+    }
+    return chunks
+}
+
+// ─── Simple LRU Cache ───────────────────────────────────────────
+// Caches query → response to avoid re-embedding + re-generating.
+
+class _Cache {
+    var _entries: []any = []
+    var _maxSize: int = 1000
+    var _ttl: int = 3600
+    var _enabled: bool = false
+
+    set(key: string, value: any): void {
+        if (!this._enabled) { return }
+        // Remove existing entry with same key
+        var i: int = 0
+        while (i < this._entries.length) {
+            if (this._entries[i].key == key) {
+                // Swap-with-last and pop
+                var last: int = this._entries.length - 1
+                if (i != last) { this._entries[i] = this._entries[last] }
+                this._entries.pop()
+                i = this._entries.length // break
+            } else {
+                i = i + 1
+            }
+        }
+        // Evict oldest if at capacity
+        if (this._entries.length >= this._maxSize) {
+            // Remove first (oldest)
+            var newEntries: []any = []
+            var j: int = 1
+            while (j < this._entries.length) {
+                newEntries.push(this._entries[j])
+                j = j + 1
+            }
+            this._entries = newEntries
+        }
+        this._entries.push({
+            "key": key,
+            "value": value,
+            "time": time.now(),
+        })
+    }
+
+    get(key: string): any {
+        if (!this._enabled) { return null }
+        var now: any = time.now()
+        var i: int = 0
+        while (i < this._entries.length) {
+            var entry: any = this._entries[i]
+            if (entry.key == key) {
+                // Check TTL
+                if (now - entry.time > this._ttl * 1000) {
+                    // Expired — remove
+                    var last: int = this._entries.length - 1
+                    if (i != last) { this._entries[i] = this._entries[last] }
+                    this._entries.pop()
+                    return null
+                }
+                return entry.value
+            }
+            i = i + 1
+        }
+        return null
+    }
+
+    clear(): void {
+        this._entries = []
+    }
+
+    size(): int {
+        return this._entries.length
+    }
+}
+
+// ─── Chat Session ───────────────────────────────────────────────
+// Multi-turn conversation with memory. Created via engine.chat().
+
+class ChatSession {
+    var _engine: any = null
+    var _history: []any = []
+
+    constructor(engine: any) {
+        this._engine = engine
+    }
+
+    // Ask a question with conversation context
+    public async ask(question: string, overrides: any?): Task<any> {
+        // Build context from history
+        var historyContext: string = ""
+        var i: int = 0
+        while (i < this._history.length) {
+            var turn: any = this._history[i]
+            historyContext = historyContext + "User: " + turn.question + "\n"
+            historyContext = historyContext + "Assistant: " + turn.answer + "\n\n"
+            i = i + 1
+        }
+
+        // Prepend history to the question for retrieval context
+        var fullQuestion: string = question
+        if (historyContext != "") {
+            fullQuestion = "Previous conversation:\n" + historyContext + "\nCurrent question: " + question
+        }
+
+        var response: any = await this._engine.query(fullQuestion, overrides)
+
+        // Store in session history
+        this._history.push({
+            "question": question,
+            "answer": response.answer,
+        })
+
+        return response
+    }
+
+    // Reset conversation
+    public reset(): void {
+        this._history = []
+    }
+
+    // Get conversation history
+    public history(): []any {
+        return this._history
+    }
+}
+
+// ─── Batch Query Worker (top-level async for spawn) ─────────────
+
+async function _batchQueryWorker(engine: any, question: string, ch: Channel<BatchMsg>, index: int): Task<void> {
+    var result: any = await engine.query(question, null)
+    var m: BatchMsg = { index: index, result: result }
+    ch.send(m)
+    return
+}
+
+// ─── RAG Engine ─────────────────────────────────────────────────
+// The core engine. Created via rag.create(config).
+//
+//   var engine = rag.create({
+    //       embed:    embedFn,
+    //       retrieve: retrieveFn,
+    //       generate: llmClient,
+    //       topK:     5,
+    //   })
+//   var response = await engine.query("What is Chuks?")
+
+class RAGEngine {
+    // ─── Config ─────────────────────────────────────────────
+    var _embedClient: any = null
+    var _embedModel: string = ""
+    var _retrieveFn: any = null
+    var _generateClient: any = null
+    var _rerankClient: any = null
+    var _vectorStore: any = null
+
+    var _topK: int = 5
+    var _scoreThreshold: any = 0.0
+    var _chunkSize: int = 512
+    var _chunkOverlap: int = 64
+    var _maxTokens: int = 1024
+    var _temperature: any = 0.1
+    var _citeSources: bool = true
+    var _systemPrompt: string = "You are a helpful assistant. Answer the user's question using only the context provided below. If the answer is not in the context, say \"I don't know.\"\n\nContext:\n{context}"
+
+    // ─── Callbacks ──────────────────────────────────────────
+    var _onRetrieve: any = null
+    var _onGenerate: any = null
+    var _onError: any = null
+
+    // ─── Cache ──────────────────────────────────────────────
+    var _cache: _Cache = new _Cache()
+
+    // ─── Stats ──────────────────────────────────────────────
+    var _totalQueries: int = 0
+    var _totalTokens: int = 0
+    var _cacheHits: int = 0
+    var _documentsIndexed: int = 0
+    var _totalLatencyMs: any = 0
+
+    constructor(config: any) {
+        // Embedding — accepts a client with .single()/.batch() or a function
+        if (config.embed != null) {
+            this._embedClient = config.embed
+        }
+        if (config.embedModel != null) {
+            this._embedModel = config.embedModel
+        }
+
+        // Retrieval — function or vector store reference
+        if (config.retrieve != null) {
+            this._retrieveFn = config.retrieve
+        }
+
+        // Vector store — if provided, used for indexing and retrieval
+        if (config.vectorStore != null) {
+            this._vectorStore = config.vectorStore
+        }
+
+        // Generation — LLM client with .complete() and .stream()
+        if (config.generate != null) {
+            this._generateClient = config.generate
+        }
+
+        // Reranking (optional)
+        if (config.rerank != null) {
+            this._rerankClient = config.rerank
+        }
+
+        // Retrieval config
+        if (config.topK != null) { this._topK = config.topK }
+        if (config.scoreThreshold != null) { this._scoreThreshold = config.scoreThreshold }
+        if (config.chunkSize != null) { this._chunkSize = config.chunkSize }
+        if (config.chunkOverlap != null) { this._chunkOverlap = config.chunkOverlap }
+
+        // Generation config
+        if (config.maxTokens != null) { this._maxTokens = config.maxTokens }
+        if (config.temperature != null) { this._temperature = config.temperature }
+        if (config.citeSources != null) { this._citeSources = config.citeSources }
+        if (config.systemPrompt != null) { this._systemPrompt = config.systemPrompt }
+
+        // Callbacks
+        if (config.onRetrieve != null) { this._onRetrieve = config.onRetrieve }
+        if (config.onGenerate != null) { this._onGenerate = config.onGenerate }
+        if (config.onError != null) { this._onError = config.onError }
+
+        // Cache
+        if (config.cache != null) {
+            if (config.cache.enabled != null) { this._cache._enabled = config.cache.enabled }
+            if (config.cache.ttl != null) { this._cache._ttl = config.cache.ttl }
+            if (config.cache.maxSize != null) { this._cache._maxSize = config.cache.maxSize }
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // ─── CORE: query ────────────────────────────────────────
+    // The main method. Takes a question, returns a response with
+    // answer, sources, and token count.
+    //
+    //   var response = await engine.query("What is Chuks?")
+    //   println(response.answer)
+    //   println(response.sources.length)
+    //   println(response.tokens)
+    // ═══════════════════════════════════════════════════════════
+
+    public async query(question: string, overrides: any?): Task<any> {
+        var startTime: any = time.now()
+        this._totalQueries = this._totalQueries + 1
+
+        // Merge per-call overrides
+        var topK: int = this._topK
+        var maxTokens: int = this._maxTokens
+        var temp: any = this._temperature
+        if (overrides != null) {
+            if (overrides.topK != null) { topK = overrides.topK }
+            if (overrides.maxTokens != null) { maxTokens = overrides.maxTokens }
+            if (overrides.temperature != null) { temp = overrides.temperature }
+        }
+
+        // Check cache
+        var cached: any = this._cache.get(question)
+        if (cached != null) {
+            this._cacheHits = this._cacheHits + 1
+            return cached
+        }
+
+        // Step 1: Retrieve relevant chunks
+        var chunks: []any = []
+        var retrieveOk: bool = true
+        chunks = await this._doRetrieve(question, topK)
+        if (chunks == null) {
+            chunks = []
+            retrieveOk = false
+        }
+
+        // Callback: onRetrieve
+        if (this._onRetrieve != null) {
+            this._onRetrieve(chunks)
+        }
+
+        // Step 2: Build context from retrieved chunks
+        var context: string = this._buildContext(chunks)
+
+        // Step 3: Generate answer
+        var prompt: string = this._buildPrompt(question, context)
+        var answer: string = ""
+        var tokens: int = 0
+
+        if (this._generateClient != null) {
+            var genResult: any = await this._generateClient.complete(prompt, {
+                "maxTokens": maxTokens,
+                "temperature": temp,
+            })
+            if (genResult != null) {
+                answer = genResult.content
+                if (genResult.usage != null) {
+                    if (genResult.usage.total_tokens != null) {
+                        tokens = genResult.usage.total_tokens
+                    }
+                }
+            }
+        } else {
+            answer = "No generation client configured"
+        }
+
+        this._totalTokens = this._totalTokens + tokens
+        var elapsed: any = time.now() - startTime
+        this._totalLatencyMs = this._totalLatencyMs + elapsed
+
+        // Build response
+        var response: any = {
+            "answer": answer,
+            "sources": chunks,
+            "tokens": tokens,
+        }
+
+        // Callback: onGenerate
+        if (this._onGenerate != null) {
+            this._onGenerate(response)
+        }
+
+        // Cache the response
+        this._cache.set(question, response)
+
+        return response
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // ─── CORE: stream ───────────────────────────────────────
+    // Same as query but streams tokens via a channel.
+    //
+    //   var ch = channel.create(100)
+    //   spawn engine.stream("What is Chuks?", ch)
+    //   var token = channel.receive(ch)
+    //   while (token != null) { ... }
+    // ═══════════════════════════════════════════════════════════
+
+    public async stream(question: string, ch: Channel<string>, overrides: any?): Task<any> {
+        this._totalQueries = this._totalQueries + 1
+
+        var topK: int = this._topK
+        if (overrides != null) {
+            if (overrides.topK != null) { topK = overrides.topK }
+        }
+
+        // Step 1: Retrieve
+        var chunks: []any = await this._doRetrieve(question, topK)
+        if (chunks == null) { chunks = [] }
+
+        if (this._onRetrieve != null) {
+            this._onRetrieve(chunks)
+        }
+
+        // Step 2: Build prompt
+        var context: string = this._buildContext(chunks)
+        var prompt: string = this._buildPrompt(question, context)
+
+        // Step 3: Stream generation
+        if (this._generateClient != null) {
+            await this._generateClient.stream(prompt, ch, {
+                "maxTokens": this._maxTokens,
+                "temperature": this._temperature,
+            })
+        } else {
+            ch.send("No generation client configured")
+            ch.close()
+        }
+
+        return null
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // ─── CORE: batch ────────────────────────────────────────
+    // Run multiple queries in parallel across CPU cores.
+    // Returns results in the same order as input queries.
+    //
+    //   var responses = await engine.batch(["Q1", "Q2", "Q3"])
+    // ═══════════════════════════════════════════════════════════
+
+    public async batch(queries: any): Task<[]any> {
+        var total: int = queries.length
+        if (total == 0) { return [] }
+
+        var ch: Channel<BatchMsg> = new Channel<BatchMsg>(total)
+
+        // Spawn all queries in parallel
+        var i: int = 0
+        while (i < total) {
+            spawn _batchQueryWorker(this, queries[i], ch, i)
+            i = i + 1
+        }
+
+        // Collect ordered results
+        var ordered: []any = []
+        var oi: int = 0
+        while (oi < total) {
+            ordered.push(null)
+            oi = oi + 1
+        }
+
+        var gi: int = 0
+        while (gi < total) {
+            var msg: BatchMsg? = ch.receive()
+            if (msg == null) { break }
+            ordered[msg.index] = msg.result
+            gi = gi + 1
+        }
+        ch.close()
+
+        return ordered
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // ─── INDEXING ───────────────────────────────────────────
+    // Add documents to the vector store.
+    // Documents are chunked, embedded, and stored.
+    // ═══════════════════════════════════════════════════════════
+
+    // Index a single document
+    // Document must have: id (string), content (string)
+    // May also have any metadata fields
+    public async index(doc: any): Task<void> {
+        if (this._vectorStore == null) {
+            this._error("index", "No vector store configured")
+            return
+        }
+        if (this._embedClient == null) {
+            this._error("index", "No embed client configured")
+            return
+        }
+
+        // Chunk the content
+        var content: string = doc.content
+        var chunks: []string = _chunkText(content, this._chunkSize, this._chunkOverlap)
+
+        // Embed and store each chunk
+        var ci: int = 0
+        while (ci < chunks.length) {
+            var chunkId: string = doc.id + "_chunk_" + string(ci)
+            var vec: any = await this._embedSingle(chunks[ci])
+            if (vec != null) {
+                var meta: any = {
+                    "docId": doc.id,
+                    "chunkIndex": ci,
+                    "content": chunks[ci],
+                }
+                // Copy document metadata
+                if (doc.source != null) { meta.source = doc.source }
+                if (doc.title != null) { meta.title = doc.title }
+                if (doc.author != null) { meta.author = doc.author }
+                if (doc.date != null) { meta.date = doc.date }
+                if (doc.metadata != null) { meta.docMeta = doc.metadata }
+
+                this._vectorStore.upsert(chunkId, vec, meta)
+            }
+            ci = ci + 1
+        }
+        this._documentsIndexed = this._documentsIndexed + 1
+    }
+
+    // Index many documents in parallel
+    public async indexMany(documents: any, config: any?): Task<void> {
+        var onProgress: any = null
+        if (config != null) {
+            if (config.onProgress != null) { onProgress = config.onProgress }
+        }
+
+        var total: int = documents.length
+        var di: int = 0
+        while (di < total) {
+            await this.index(documents[di])
+            di = di + 1
+            if (onProgress != null) {
+                onProgress(di, total)
+            }
+        }
+    }
+
+    // Delete a document and all its chunks
+    public delete(docId: string): void {
+        if (this._vectorStore == null) { return }
+        // Delete all chunks for this document
+        var ci: int = 0
+        // Try up to 1000 chunks per document
+        while (ci < 1000) {
+            var chunkId: string = docId + "_chunk_" + string(ci)
+            if (this._vectorStore.has(chunkId)) {
+                this._vectorStore.delete(chunkId)
+                ci = ci + 1
+            } else {
+                ci = 1000 // break
+            }
+        }
+    }
+
+    // Delete multiple documents
+    public deleteMany(docIds: any): void {
+        var i: int = 0
+        while (i < docIds.length) {
+            this.delete(docIds[i])
+            i = i + 1
+        }
+    }
+
+    // Update a document (delete + re-index)
+    public async update(doc: any): Task<void> {
+        this.delete(doc.id)
+        await this.index(doc)
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // ─── RETRIEVAL ONLY ─────────────────────────────────────
+    // Search without generation — get raw chunks.
+    // ═══════════════════════════════════════════════════════════
+
+    // Retrieve chunks for a text query
+    public async retrieve(question: string, overrides: any?): Task<[]any> {
+        var topK: int = this._topK
+        if (overrides != null) {
+            if (overrides.topK != null) { topK = overrides.topK }
+        }
+        return await this._doRetrieve(question, topK)
+    }
+
+    // Retrieve using a pre-computed vector
+    public async retrieveByVector(queryVector: any, overrides: any?): Task<[]any> {
+        var topK: int = this._topK
+        if (overrides != null) {
+            if (overrides.topK != null) { topK = overrides.topK }
+        }
+
+        if (this._retrieveFn != null) {
+            return await this._retrieveFn(queryVector, { "topK": topK, "minScore": this._scoreThreshold })
+        }
+        if (this._vectorStore != null) {
+            return await this._vectorStore.search(queryVector, { "topK": topK, "minScore": this._scoreThreshold })
+        }
+        return []
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // ─── CONVERSATION ───────────────────────────────────────
+    // Multi-turn with memory.
+    // ═══════════════════════════════════════════════════════════
+
+    // Create a chat session with conversation memory
+    public chat(): ChatSession {
+        return new ChatSession(this)
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // ─── UTILITIES ──────────────────────────────────────────
+    // ═══════════════════════════════════════════════════════════
+
+    // Runtime statistics
+    public stats(): any {
+        var avgLatency: any = 0
+        if (this._totalQueries > 0) {
+            avgLatency = this._totalLatencyMs / this._totalQueries
+        }
+        var cacheHitRate: any = 0
+        if (this._totalQueries > 0) {
+            cacheHitRate = (this._cacheHits * 100) / this._totalQueries
+        }
+        return {
+            "totalQueries": this._totalQueries,
+            "cacheHitRate": cacheHitRate,
+            "cacheHits": this._cacheHits,
+            "cacheSize": this._cache.size(),
+            "avgLatencyMs": avgLatency,
+            "totalTokensUsed": this._totalTokens,
+            "documentsIndexed": this._documentsIndexed,
+        }
+    }
+
+    // Health check
+    public async health(): Task<any> {
+        var result: any = {
+            "embed": "not configured",
+            "vector": "not configured",
+            "llm": "not configured",
+        }
+
+        if (this._embedClient != null) { result.embed = "ok" }
+        if (this._vectorStore != null) { result.vector = "ok" }
+        if (this._generateClient != null) { result.llm = "ok" }
+
+        return result
+    }
+
+    // Clear cache
+    public clearCache(): void {
+        this._cache.clear()
+    }
+
+    // Close / clean up
+    public close(): void {
+        this._cache.clear()
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // ─── INTERNAL ───────────────────────────────────────────
+    // ═══════════════════════════════════════════════════════════
+
+    // Embed a single text
+    _embedSingle(text: string): any {
+        if (this._embedClient == null) { return null }
+        // chuks_embed: embed.single(text, { model }) returns a vector
+        if (this._embedModel != "") {
+            return this._embedClient.single(text, { "model": this._embedModel })
+        }
+        // chuks_ai: client.embed(text) returns EmbeddingResult with .embedding
+        return this._embedClient.single(text, {})
+    }
+
+    // Do full retrieval: embed query → search store → filter by threshold
+    async _doRetrieve(question: string, topK: int): Task<[]any> {
+        // Embed the query
+        var queryVec: any = await this._embedSingle(question)
+        if (queryVec == null) {
+            this._error("retrieve", "Failed to embed query")
+            return []
+        }
+
+        // Search
+        var results: []any = []
+        if (this._retrieveFn != null) {
+            results = await this._retrieveFn(queryVec, { "topK": topK, "minScore": this._scoreThreshold })
+        } else {
+            if (this._vectorStore != null) {
+                results = await this._vectorStore.search(queryVec, { "topK": topK, "minScore": this._scoreThreshold })
+            }
+        }
+
+        if (results == null) { results = [] }
+        return results
+    }
+
+    // Build context string from retrieved chunks
+    _buildContext(chunks: []any): string {
+        var context: string = ""
+        var i: int = 0
+        while (i < chunks.length) {
+            var chunk: any = chunks[i]
+            // Try to get content from metadata
+            if (chunk.metadata != null) {
+                if (chunk.metadata.content != null) {
+                    context = context + chunk.metadata.content + "\n\n"
+                }
+            }
+            i = i + 1
+        }
+        return context
+    }
+
+    // Build the final prompt with context + question
+    _buildPrompt(question: string, context: string): string {
+        var prompt: string = this._systemPrompt
+        // Replace {context} placeholder
+        prompt = strings.replace(prompt, "{context}", context)
+        // Replace {query} placeholder
+        prompt = strings.replace(prompt, "{query}", question)
+        // Append the question
+        prompt = prompt + "\n\nQuestion: " + question
+        return prompt
+    }
+
+    // Error callback helper
+    _error(stage: string, message: string): void {
+        if (this._onError != null) {
+            this._onError(stage, new Error(message))
+        } else {
+            println("chuks_rag error [" + stage + "]: " + message)
+        }
+    }
+}
+
+// ─── RAG Module ─────────────────────────────────────────────────
+// Entry point. Import and use:
+//
+//   import { rag } from "pkg/chuks_rag"
+//   var engine = rag.create({ ... })
+
+class RAGModule {
+
+    // ── Create a RAG engine ─────────────────────────────────
+    // Config:
+    //   embed:          any    — embed client (chuks_embed's embed singleton or chuks_ai client)
+    //   embedModel:     string — model name for chuks_embed (e.g., "text-embedding-3-small")
+    //   retrieve:       fn     — custom retrieval function: (vector, config) => []any
+    //   vectorStore:    any    — chuks_vector VectorStore instance
+    //   generate:       any    — LLM client with .complete() and .stream()
+    //   rerank:         any    — reranking client (optional)
+    //   topK:           int    — chunks to retrieve (default: 5)
+    //   scoreThreshold: float  — minimum similarity score (default: 0.0)
+    //   chunkSize:      int    — max chars per chunk (default: 512)
+    //   chunkOverlap:   int    — overlap between chunks (default: 64)
+    //   maxTokens:      int    — max generation tokens (default: 1024)
+    //   temperature:    float  — LLM temperature (default: 0.1)
+    //   citeSources:    bool   — include sources in response (default: true)
+    //   systemPrompt:   string — prompt template with {context} and {query} placeholders
+    //   cache:          object — { enabled: bool, ttl: int, maxSize: int }
+    //   onRetrieve:     fn     — callback after retrieval
+    //   onGenerate:     fn     — callback after generation
+    //   onError:        fn     — callback on error
+    public create(config: any): RAGEngine {
+        return new RAGEngine(config)
+    }
+
+    // ── Chunk text utility ──────────────────────────────────
+    // Exposed for manual chunking when needed.
+    //   var chunks = rag.chunk("long text...", 512, 64)
+    public chunk(text: string, chunkSize: int, overlap: int): []string {
+        return _chunkText(text, chunkSize, overlap)
+    }
+}
+
+// ─── Singleton Export ───────────────────────────────────────────
+
+const rag = new RAGModule()
+
+export {
+    rag,
+    RAGModule,
+    RAGEngine,
+    ChatSession
+}

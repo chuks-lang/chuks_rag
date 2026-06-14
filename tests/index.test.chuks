@@ -1,0 +1,344 @@
+import { test } from "std/test"
+import { rag, RAGEngine, ChatSession } from "../src/index.chuks"
+
+var passed: int = 0
+var failed: int = 0
+var failures: []string = []
+
+function pass(label: string): void {
+    passed = passed + 1
+    println("  PASS: " + label)
+}
+
+function fail(label: string, detail: string): void {
+    failed = failed + 1
+    failures.push("FAIL: " + label + " — " + detail)
+    println("  FAIL: " + label + " — " + detail)
+}
+
+// ─── Module Existence ───────────────────────────────────────────
+
+function testModuleExists(): void {
+    if (rag != null) { pass("rag module exists") }
+    else { fail("rag module", "is null") }
+}
+
+function testCreateReturnsEngine(): void {
+    var engine = rag.create({})
+    if (engine != null) { pass("rag.create({}) returns non-null") }
+    else { fail("rag.create", "returned null") }
+}
+
+// ─── Text Chunking ──────────────────────────────────────────────
+
+function testChunkSmallText(): void {
+    var chunks: []string = rag.chunk("hello", 512, 64)
+    if (chunks.length == 1) { pass("chunk: short text → 1 chunk") }
+    else { fail("chunk: short text", "expected 1, got " + string(chunks.length)) }
+
+    if (chunks[0] == "hello") { pass("chunk: content preserved") }
+    else { fail("chunk: content", "expected 'hello', got '" + chunks[0] + "'") }
+}
+
+function testChunkLongText(): void {
+    // Build a string longer than chunkSize
+    var text: string = ""
+    var i: int = 0
+    while (i < 50) {
+        text = text + "abcdefghij" // 10 chars each
+        i = i + 1
+    }
+    // text is now 500 chars, chunkSize=200, overlap=50
+    var chunks: []string = rag.chunk(text, 200, 50)
+    // Should produce more than 1 chunk
+    if (chunks.length > 1) { pass("chunk: long text → multiple chunks (" + string(chunks.length) + ")") }
+    else { fail("chunk: long text", "expected > 1 chunk, got " + string(chunks.length)) }
+}
+
+function testChunkOverlap(): void {
+    // 20 chars, chunkSize=10, overlap=5
+    // "abcdefghijklmnopqrst"
+    // chunk 0: "abcdefghij" (pos 0-10)
+    // chunk 1: "fghijklmno" (pos 5-15)
+    // chunk 2: "klmnopqrst" (pos 10-20)
+    var text: string = "abcdefghijklmnopqrst"
+    var chunks: []string = rag.chunk(text, 10, 5)
+    if (chunks.length == 3) { pass("chunk overlap: 3 chunks") }
+    else { fail("chunk overlap", "expected 3, got " + string(chunks.length)) }
+
+    if (chunks[0] == "abcdefghij") { pass("chunk overlap: first chunk correct") }
+    else { fail("chunk overlap: first", "got '" + chunks[0] + "'") }
+
+    if (chunks[1] == "fghijklmno") { pass("chunk overlap: second chunk correct") }
+    else { fail("chunk overlap: second", "got '" + chunks[1] + "'") }
+}
+
+function testChunkNoOverlap(): void {
+    var text: string = "abcdefghijklmnopqrst"
+    var chunks: []string = rag.chunk(text, 10, 0)
+    if (chunks.length == 2) { pass("chunk no-overlap: 2 chunks") }
+    else { fail("chunk no-overlap", "expected 2, got " + string(chunks.length)) }
+}
+
+function testChunkExactFit(): void {
+    var text: string = "abcdefghij" // exactly 10 chars
+    var chunks: []string = rag.chunk(text, 10, 5)
+    if (chunks.length == 1) { pass("chunk exact fit: 1 chunk") }
+    else { fail("chunk exact fit", "expected 1, got " + string(chunks.length)) }
+}
+
+function testChunkEmpty(): void {
+    var chunks: []string = rag.chunk("", 512, 64)
+    if (chunks.length == 1) { pass("chunk empty: 1 chunk (empty string)") }
+    else { fail("chunk empty", "expected 1, got " + string(chunks.length)) }
+}
+
+// ─── Engine Config ──────────────────────────────────────────────
+
+function testEngineDefaults(): void {
+    var engine = rag.create({})
+    var st: any = engine.stats()
+    if (st.totalQueries == 0) { pass("defaults: totalQueries = 0") }
+    else { fail("defaults: totalQueries", "expected 0") }
+
+    if (st.documentsIndexed == 0) { pass("defaults: documentsIndexed = 0") }
+    else { fail("defaults: documentsIndexed", "expected 0") }
+
+    if (st.cacheSize == 0) { pass("defaults: cacheSize = 0") }
+    else { fail("defaults: cacheSize", "expected 0") }
+}
+
+function testEngineCustomConfig(): void {
+    var engine = rag.create({
+        topK: 10,
+        chunkSize: 1024,
+        chunkOverlap: 128,
+        maxTokens: 2048,
+        temperature: 0.5,
+        citeSources: false,
+    })
+    // Engine was created without error
+    if (engine != null) { pass("custom config: engine created") }
+    else { fail("custom config", "returned null") }
+}
+
+function testCacheConfig(): void {
+    var engine = rag.create({
+        cache: {
+            enabled: true,
+            ttl: 1800,
+            maxSize: 500,
+        },
+    })
+    if (engine != null) { pass("cache config: engine created") }
+    else { fail("cache config", "returned null") }
+}
+
+// ─── Health Check ───────────────────────────────────────────────
+
+async function testHealthNoClients(): Task<void> {
+    var engine = rag.create({})
+    var h: any = await engine.health()
+    if (h.embed == "not configured") { pass("health: embed = not configured") }
+    else { fail("health: embed", "expected 'not configured'") }
+
+    if (h.vector == "not configured") { pass("health: vector = not configured") }
+    else { fail("health: vector", "expected 'not configured'") }
+
+    if (h.llm == "not configured") { pass("health: llm = not configured") }
+    else { fail("health: llm", "expected 'not configured'") }
+}
+
+async function testHealthWithClients(): Task<void> {
+    var mockEmbed: any = { "single": null }
+    var mockVector: any = { "search": null }
+    var mockLlm: any = { "complete": null }
+
+    var engine = rag.create({
+        embed: mockEmbed,
+        vectorStore: mockVector,
+        generate: mockLlm,
+    })
+    var h: any = await engine.health()
+    if (h.embed == "ok") { pass("health: embed = ok") }
+    else { fail("health: embed", "expected 'ok'") }
+
+    if (h.vector == "ok") { pass("health: vector = ok") }
+    else { fail("health: vector", "expected 'ok'") }
+
+    if (h.llm == "ok") { pass("health: llm = ok") }
+    else { fail("health: llm", "expected 'ok'") }
+}
+
+// ─── Stats ──────────────────────────────────────────────────────
+
+function testStatsStructure(): void {
+    var engine = rag.create({})
+    var st: any = engine.stats()
+    if (st.totalQueries != null) { pass("stats: has totalQueries") }
+    else { fail("stats", "missing totalQueries") }
+
+    if (st.cacheHitRate != null) { pass("stats: has cacheHitRate") }
+    else { fail("stats", "missing cacheHitRate") }
+
+    if (st.totalTokensUsed != null) { pass("stats: has totalTokensUsed") }
+    else { fail("stats", "missing totalTokensUsed") }
+
+    if (st.documentsIndexed != null) { pass("stats: has documentsIndexed") }
+    else { fail("stats", "missing documentsIndexed") }
+
+    if (st.avgLatencyMs != null) { pass("stats: has avgLatencyMs") }
+    else { fail("stats", "missing avgLatencyMs") }
+}
+
+// ─── Chat Session ───────────────────────────────────────────────
+
+function testChatSessionCreate(): void {
+    var engine = rag.create({})
+    var session: ChatSession = engine.chat()
+    if (session != null) { pass("chat: session created") }
+    else { fail("chat: session", "returned null") }
+}
+
+function testChatSessionHistory(): void {
+    var engine = rag.create({})
+    var session: ChatSession = engine.chat()
+    var hist: []any = session.history()
+    if (hist.length == 0) { pass("chat: initial history empty") }
+    else { fail("chat: initial history", "expected 0, got " + string(hist.length)) }
+}
+
+function testChatSessionReset(): void {
+    var engine = rag.create({})
+    var session: ChatSession = engine.chat()
+    session.reset()
+    var hist: []any = session.history()
+    if (hist.length == 0) { pass("chat: reset clears history") }
+    else { fail("chat: reset", "expected 0") }
+}
+
+// ─── Clear Cache ────────────────────────────────────────────────
+
+function testClearCache(): void {
+    var engine = rag.create({
+        cache: { enabled: true, ttl: 3600, maxSize: 100 },
+    })
+    engine.clearCache()
+    var st: any = engine.stats()
+    if (st.cacheSize == 0) { pass("clearCache: size = 0") }
+    else { fail("clearCache", "expected 0") }
+}
+
+// ─── Close ──────────────────────────────────────────────────────
+
+function testClose(): void {
+    var engine = rag.create({})
+    engine.close()
+    // Should not throw
+    pass("close: completed without error")
+}
+
+// ─── Query Without Clients ──────────────────────────────────────
+
+async function testQueryNoGenerate(): Task<void> {
+    var engine = rag.create({})
+    var response: any = await engine.query("test question", null)
+    if (response.answer == "No generation client configured") {
+        pass("query: returns fallback when no LLM configured")
+    } else {
+        fail("query: no generate", "unexpected answer: " + response.answer)
+    }
+}
+
+async function testQueryStatsIncrement(): Task<void> {
+    var engine = rag.create({})
+    await engine.query("q1", null)
+    await engine.query("q2", null)
+    var st: any = engine.stats()
+    if (st.totalQueries == 2) { pass("query: totalQueries incremented to 2") }
+    else { fail("query: totalQueries", "expected 2, got " + string(st.totalQueries)) }
+}
+
+// ─── System Prompt ──────────────────────────────────────────────
+
+function testCustomSystemPrompt(): void {
+    var engine = rag.create({
+        systemPrompt: "Custom prompt with {context} and {query}",
+    })
+    // Engine created with custom prompt
+    if (engine != null) { pass("systemPrompt: engine with custom prompt created") }
+    else { fail("systemPrompt", "returned null") }
+}
+
+// ─── Callbacks ──────────────────────────────────────────────────
+
+var callbackCalled: bool = false
+
+async function testOnErrorCallback(): Task<void> {
+    callbackCalled = false
+    var engine = rag.create({
+        embed: { "single": null },
+        onError: function(stage: string, err: any): void {
+            callbackCalled = true
+        },
+    })
+    // Index without a real embed will trigger error flow
+    // The callback mechanism is tested via config acceptance
+    if (engine != null) { pass("onError: callback accepted in config") }
+    else { fail("onError", "engine null") }
+}
+
+// ─── Main ───────────────────────────────────────────────────────
+
+async function main(): Task<void> {
+    var start: any = test.now()
+    println("chuks_rag test suite")
+    println("══════════════════════════════════════════")
+
+    println("\n── Module ──")
+    testModuleExists()
+    testCreateReturnsEngine()
+
+    println("\n── Text Chunking ──")
+    testChunkSmallText()
+    testChunkLongText()
+    testChunkOverlap()
+    testChunkNoOverlap()
+    testChunkExactFit()
+    testChunkEmpty()
+
+    println("\n── Engine Config ──")
+    testEngineDefaults()
+    testEngineCustomConfig()
+    testCacheConfig()
+
+    println("\n── Health Check ──")
+    await testHealthNoClients()
+    await testHealthWithClients()
+
+    println("\n── Stats ──")
+    testStatsStructure()
+
+    println("\n── Chat Session ──")
+    testChatSessionCreate()
+    testChatSessionHistory()
+    testChatSessionReset()
+
+    println("\n── Cache ──")
+    testClearCache()
+
+    println("\n── Close ──")
+    testClose()
+
+    println("\n── Query (no clients) ──")
+    await testQueryNoGenerate()
+    await testQueryStatsIncrement()
+
+    println("\n── Config ──")
+    testCustomSystemPrompt()
+    await testOnErrorCallback()
+
+    println("══════════════════════════════════════════")
+    var elapsed: any = test.now() - start
+    test.report(passed, failed, failures, elapsed)
+}

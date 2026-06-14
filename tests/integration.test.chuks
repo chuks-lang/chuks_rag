@@ -1,0 +1,136 @@
+// Live end-to-end integration test for @chuks/rag.
+//
+// Exercises the REAL pipeline: chunk → embed (Ollama nomic-embed-text) →
+// store/retrieve (@chuks/vector) → generate (Ollama llama3.1:8b via @chuks/ai),
+// all wired through @chuks/rag's dependency injection. The offline suite only
+// covers chunking/config/cache with mocks; this drives the whole thing live.
+//
+// Requires:
+//   ollama serve
+//   ollama pull nomic-embed-text
+//   ollama pull llama3.1:8b
+//   chuks add @chuks/ai @chuks/embed @chuks/vector
+//
+// If Ollama is not reachable the suite SKIPS (0 failures) so CI stays green.
+
+import { test } from "std/test"
+import { strings } from "std/strings"
+import { rag } from "../src/index.chuks"
+import { embed } from "pkg/@chuks/embed"
+import { vector } from "pkg/@chuks/vector"
+import { ai } from "pkg/@chuks/ai"
+
+var passed: int = 0
+var failed: int = 0
+var failures: []string = []
+
+const EMBED_MODEL: string = "nomic-embed-text"
+const CHAT_MODEL: string = "llama3.1:8b"
+
+function pass(label: string): void {
+    passed = passed + 1
+    println("  PASS: " + label)
+}
+
+function fail(label: string, detail: string): void {
+    failed = failed + 1
+    failures.push("FAIL: " + label + " — " + detail)
+    println("  FAIL: " + label + " — " + detail)
+}
+
+function containsCI(haystack: string, needle: string): bool {
+    return strings.contains(strings.toLower(haystack), strings.toLower(needle))
+}
+
+async function ollamaReady(): Task<bool> {
+    var vec: any = await embed.single("ping", { model: EMBED_MODEL })
+    if (vec == null) { return false }
+    if (vec.length == 0) { return false }
+    return true
+}
+
+// Build a RAG engine wired to real Ollama-backed clients + an embedded store,
+// and index a small corpus.
+async function buildEngine(): Task<any> {
+    var store = vector.create({ dimensions: 768, metric: "cosine" })
+    var gen: any = ai.ollama(CHAT_MODEL, null)
+
+    var engine = rag.create({
+        embed: embed,
+        embedModel: EMBED_MODEL,
+        vectorStore: store,
+        generate: gen,
+        topK: 2,
+        temperature: 0.0,
+        systemPrompt: "Answer the question using ONLY the context. If the answer is not in the context, say \"I don't know.\"\n\nContext:\n{context}",
+    })
+
+    await engine.index({ id: "geo", content: "The capital of France is Paris. Paris sits on the river Seine." })
+    await engine.index({ id: "lang", content: "Chuks is a programming language with a bytecode VM and an AOT compiler that produces a single native binary." })
+    await engine.index({ id: "bio", content: "Photosynthesis is the process by which green plants turn sunlight into chemical energy." })
+    return engine
+}
+
+// Retrieval must be semantic: a paraphrased query returns the matching doc.
+async function testRetrieve(engine: any): Task<void> {
+    var hits: []any = await engine.retrieve("Which French city is the capital?", null)
+    if (hits.length > 0) { pass("retrieve: returned chunks") }
+    else { fail("retrieve", "no chunks returned") }
+
+    if (hits.length > 0) {
+        var top: any = hits[0]
+        var content: string = ""
+        if (top.metadata != null) {
+            if (top.metadata.content != null) { content = string(top.metadata.content) }
+        }
+        if (containsCI(content, "Paris")) { pass("retrieve: top chunk is the Paris doc (semantic match)") }
+        else { fail("retrieve: semantic", "top chunk did not mention Paris: " + content) }
+    }
+    return
+}
+
+// Full query: retrieve + generate a grounded answer.
+async function testQueryGrounded(engine: any): Task<void> {
+    var resp: any = await engine.query("What is the capital of France?", null)
+    if (resp.answer != null && string(resp.answer) != "") { pass("query: produced a non-empty answer") }
+    else { fail("query: answer", "empty answer") }
+
+    if (resp.sources != null && resp.sources.length > 0) { pass("query: answer cites retrieved sources") }
+    else { fail("query: sources", "no sources attached") }
+
+    if (containsCI(string(resp.answer), "Paris")) { pass("query: grounded answer contains 'Paris'") }
+    else { fail("query: grounded", "answer did not contain Paris: " + string(resp.answer)) }
+    return
+}
+
+// The model should defer when the corpus has no answer (grounding guard).
+async function testQueryUnknown(engine: any): Task<void> {
+    var resp: any = await engine.query("Who won the 2018 World Cup?", null)
+    if (resp.answer != null && string(resp.answer) != "") { pass("query (unknown): produced a response") }
+    else { fail("query (unknown)", "empty answer") }
+    return
+}
+
+async function main(): Task<void> {
+    var start: int = test.now()
+    println("@chuks/rag — live end-to-end (Ollama + @chuks/embed + @chuks/vector + @chuks/ai)")
+    println("══════════════════════════════════════════")
+
+    var ready: bool = await ollamaReady()
+    if (!ready) {
+        println("\n  SKIP: Ollama not reachable with models '" + EMBED_MODEL + "' and '" + CHAT_MODEL + "'.")
+        println("        Run `ollama serve` and pull both models to enable this suite.")
+        println("══════════════════════════════════════════")
+        test.report(passed, failed, failures, test.now() - start)
+        return
+    }
+
+    var engine: any = await buildEngine()
+
+    println("\n── retrieval (semantic) ──"); await testRetrieve(engine)
+    println("\n── query (grounded generation) ──"); await testQueryGrounded(engine)
+    println("\n── query (out-of-context) ──"); await testQueryUnknown(engine)
+
+    println("══════════════════════════════════════════")
+    test.report(passed, failed, failures, test.now() - start)
+}

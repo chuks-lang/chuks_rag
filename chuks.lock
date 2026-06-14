@@ -1,0 +1,90 @@
+{
+  "lockVersion": 1,
+  "packages": {
+    "@chuks/ai@0.0.3": {
+      "version": "0.0.3",
+      "commitSha": "3842e97e62f0d9d385ee56291008b37a61706086",
+      "contentHash": "d000a00c775e8c9d3ee97fdf0cf1be329d9ef89c898d980cf7a577912ca1dd3f",
+      "permissions": {
+        "chuksArrow": false,
+        "chuksToC": false,
+        "chuksToRust": false,
+        "crypto.hash": false,
+        "crypto.sign": false,
+        "db.access": false,
+        "env.read": true,
+        "env.write": false,
+        "fs.delete": false,
+        "fs.read": false,
+        "fs.write": false,
+        "install.scripts": false,
+        "net.bind": false,
+        "net.outbound": true,
+        "proc.exec": false,
+        "proc.exit": false,
+        "sys.info": false,
+        "sys.paths": false
+      },
+      "declaredDomains": [],
+      "acceptedAt": "2026-06-14T16:14:24Z"
+    },
+    "@chuks/embed@1.0.2": {
+      "version": "1.0.2",
+      "commitSha": "9056a26ab4feb7b8b94a2c88bd41b7b1ada5e29f",
+      "contentHash": "4fab52b5650a9c38f2ed49fa0ce040943ba930f448198e52146809dd345035e8",
+      "permissions": {
+        "chuksArrow": false,
+        "chuksToC": false,
+        "chuksToRust": false,
+        "crypto.hash": false,
+        "crypto.sign": false,
+        "db.access": false,
+        "env.read": true,
+        "env.write": false,
+        "fs.delete": false,
+        "fs.read": false,
+        "fs.write": false,
+        "install.scripts": false,
+        "net.bind": false,
+        "net.outbound": true,
+        "proc.exec": false,
+        "proc.exit": false,
+        "sys.info": false,
+        "sys.paths": false
+      },
+      "declaredDomains": [
+        "api.openai.com",
+        "api.cohere.ai"
+      ],
+      "acceptedAt": "2026-06-14T16:14:24Z"
+    },
+    "@chuks/vector@1.0.1": {
+      "version": "1.0.1",
+      "commitSha": "85258e7be50e49c58749359d9d84b962dae104e7",
+      "contentHash": "157558afa3dce1f5cecb89258d2a19f2ad01aef2a6f635426584655f2953b0a8",
+      "permissions": {
+        "chuksArrow": false,
+        "chuksToC": false,
+        "chuksToRust": false,
+        "crypto.hash": false,
+        "crypto.sign": false,
+        "db.access": false,
+        "env.read": false,
+        "env.write": false,
+        "fs.delete": false,
+        "fs.read": true,
+        "fs.write": true,
+        "install.scripts": false,
+        "net.bind": false,
+        "net.outbound": false,
+        "proc.exec": false,
+        "proc.exit": false,
+        "sys.info": false,
+        "sys.paths": false
+      },
+      "declaredDomains": [],
+      "acceptedAt": "2026-06-14T16:14:24Z"
+    }
+  },
+  "__signature": "hmac-sha256:AW6DfFc37ru2T1+dVZ175RTDjliI3Cxh7QA7yQwAy5Q="
+}
