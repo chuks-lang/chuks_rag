@@ -478,7 +478,7 @@ class RAGEngine {
         var ci: int = 0
         while (ci < chunks.length) {
             var chunkId: string = doc.id + "_chunk_" + string(ci)
-            var vec: any = await this._embedSingle(chunks[ci])
+            var vec: any = await this._embedSingle(chunks[ci], "search_document")
             if (vec != null) {
                 var meta: any = {
                     "docId": doc.id,
@@ -643,21 +643,24 @@ class RAGEngine {
     // ─── INTERNAL ───────────────────────────────────────────
     // ═══════════════════════════════════════════════════════════
 
-    // Embed a single text
-    _embedSingle(text: string): any {
+    // Embed a single text. `role` is "search_document" (indexing) or
+    // "search_query" (retrieval): asymmetric embedding models (e.g. Cohere v3)
+    // need the query and the documents embedded differently or recall collapses.
+    // Symmetric models (OpenAI, Ollama) ignore it.
+    _embedSingle(text: string, role: string): any {
         if (this._embedClient == null) { return null }
-        // chuks_embed: embed.single(text, { model }) returns a vector
+        // chuks_embed: embed.single(text, { model, inputType }) returns a vector
         if (this._embedModel != "") {
-            return this._embedClient.single(text, { "model": this._embedModel })
+            return this._embedClient.single(text, { "model": this._embedModel, "inputType": role })
         }
         // chuks_ai: client.embed(text) returns EmbeddingResult with .embedding
-        return this._embedClient.single(text, {})
+        return this._embedClient.single(text, { "inputType": role })
     }
 
     // Do full retrieval: embed query → search store → filter by threshold
     async _doRetrieve(question: string, topK: int): Task<[]any> {
         // Embed the query
-        var queryVec: any = await this._embedSingle(question)
+        var queryVec: any = await this._embedSingle(question, "search_query")
         if (queryVec == null) {
             this._error("retrieve", "Failed to embed query")
             return []
